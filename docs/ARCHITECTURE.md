@@ -61,9 +61,9 @@ It measures two things:
    a visitor across sites or days.
 2. One snippet per project: a script tag for websites, a few lines of collector
    config for APIs.
-3. Comparable numbers: every project is measured the same way, and traffic that
-   looks inflated is rejected or flagged by the same rules (section 3.5), so the
-   operator table compares like with like.
+3. Comparable numbers: every project, Skyhitz's own included, is measured the
+   same way, and traffic that looks inflated is rejected or flagged by the same
+   rules (section 3.5), so the operator table compares like with like.
 4. Strict tenant isolation: a project sees only its own data.
 5. Stellar-native identity: sign in with a Stellar account, no passwords.
 6. Free for projects and SCF, and cheap enough to run that it stays that way.
@@ -172,30 +172,36 @@ The system has three zones:
    project's `data-site` id.
    - Before its first event on a page, it gets a challenge from `GET /c` and
      solves it. Every event carries the answer (section 3.5).
-   - It reads only the page URL and the referrer. It never reads screen size or
-     language.
+   - It sends a page view only once the page is visible, and a route change
+     only when the path changes. In a frame, it waits until the frame is on
+     screen (section 3.5).
+   - Besides the page URL and the referrer, it reads only whether the page is
+     visible and, in a frame, whether the frame is on screen and the parent
+     page's origin. It never reads screen size or language.
    - It sends nothing when the visitor has opted out (a flag set only when they
      opt out on the project's privacy page) or when the browser sends Global
      Privacy Control.
    - An optional one-line helper for Stellar Wallets Kit sends a
-     `wallet_connect` event with the wallet type, never the address.
+     `wallet_connect` event with the wallet type, never the address. It counts
+     once per visitor and day (section 3.5).
 3. **Filter at the edge.** The Edge Worker runs these steps in order:
 
    | Step | What happens |
    | --- | --- |
    | Site check | Looks up `data-site` in KV. The site must be active, and the request's `Origin` must match the domain registered at enrollment. |
    | Request checks | Rejects user agents on Umami's own bot list (`isbot`) and requests without browser fetch metadata (`Sec-Fetch-*` headers), and applies rate limits. These are cheap filters for crawlers and careless scripts, not proof: a server-side client can send any header (section 3.5). |
-   | Token check | Requires a valid challenge token for this site, network and user agent, with its proof of work. A post without one is rejected. This is how the "events are only accepted from browser execution" rule on the Setup screen is enforced (section 3.5). |
-   | Allowlist fields | Rebuilds the event from scratch: `type` (only `event`, so `identify` calls are refused), the site id, the page path without query string or fragment, the referrer's domain, and the event name and data. Nothing else is copied. Umami's API also accepts `ip`, `userAgent`, `timestamp`, `browser`, `os`, `device`, `hostname`, `id`, `salt`, `screen`, `language` and `title` in the body, and prefers several of them over the request itself, so passing any of them on would let a client choose its own IP, country, device or date. |
+   | Token check | Requires a valid challenge token for this site, network and user agent, with its proof of work. A post without one is rejected. This is how the "events are only accepted from browser execution" rule on the Setup screen is enforced (section 3.5). If a visitor's network changed since the challenge, the tracker gets a new token and sends the event again, one time. When this check passes, the edge answers the tracker right away and runs the steps below in the background. |
+   | Allowlist fields | Rebuilds the event from scratch: `type` (only `event`, so `identify` calls are refused), the site id, the page path without query string or fragment, the referrer's domain, and the event name and data. Nothing else is copied: the frame details and the solve-time bucket (section 3.5) feed the steps and counts below and are never forwarded. Umami's API also accepts `ip`, `userAgent`, `timestamp`, `browser`, `os`, `device`, `hostname`, `id`, `salt`, `screen`, `language` and `title` in the body, and prefers several of them over the request itself, so passing any of them on would let a client choose its own IP, country, device or date. |
    | Pseudonymize | Replaces the visitor's address with HMAC-SHA-256 over the site id and the address, keyed with a random key for the current UTC day. The address is the one Cloudflare sees on the connection, never a forwarded header, and an IPv6 address is first cut to its /64, since one device or server can hold a whole /64. The result is written as an IPv6 address in the documentation range `2001:db8::/32`, from 96 bits of the HMAC. Umami uses the country header only when the client address is a valid IP that isn't private or local, and no real visitor has an address in that range. The SES API creates each day's key in advance, and KV deletes it one hour after its day ends. Once the key is gone, nobody, including us, can map a stored session back to an IP. |
-   | Network budget | Reads the verdict the token carries: within its network's budget, or suspect (section 3.5). |
+   | Verdict | Marks the event suspect if its page sits in a frame whose parent isn't one of the project's registered domains, or if the network's Durable Object finds the visitor over its network's budget. Drops a key event, such as `wallet_connect`, that the visitor already sent that day (section 3.5). |
    | Country | Sets the `cf-ipcountry` header from Cloudflare's own lookup (`request.cf.country`). Region and city are never forwarded. |
    | Forward | Sends the event to Umami's `/api/send` through the tunnel, with the pseudonym in the header Umami reads the client IP from. The request is built from scratch, headers included, so nothing else the client sent reaches Umami. Suspect events go to the project's second website in Umami, its suspect bucket, instead of the main one. |
    | Buffer | If the origin can't be reached, writes the cleaned event to an R2 bucket restricted to the EU, stamped with the time the edge received it. A job replays it when the origin is back, with that timestamp, so it lands in the right hour. |
 
    Each rejection is counted per site and reason in Workers Analytics Engine.
-   Rejected and suspect events together make up the operator table's Bot %
-   column.
+   The operator table's Bot % column is the suspect share only. Rejected posts
+   are shown separately and never flag a project, since anyone can send them
+   with a site id copied from a public page (section 3.5).
 
 4. **Store.** Umami derives a session from the pseudonym and the user agent,
    parses browser and device class, and writes the event to PostgreSQL. Umami
@@ -210,7 +216,10 @@ The system has three zones:
 
 **Ad blockers.** The names `/v/{version}/app.js`, `/c` and `/e` avoid the
 patterns ad blockers filter on, and CI checks them against EasyList and
-EasyPrivacy. Projects don't proxy the endpoints through their own domains:
+EasyPrivacy. It also checks them against the NoCoin list and uBlock Origin's
+resource-abuse list, which block in-browser miners, since a proof of work could
+be mistaken for one. Projects don't proxy the endpoints through their own
+domains:
 behind a project's proxy, every event would arrive from the project's server,
 so the edge would see one network instead of the visitors' and would have to
 trust whatever address the proxy claims. If blocking by domain becomes a
@@ -420,6 +429,10 @@ gigabytes. A load test at the target volume is part of milestone 2.
 - **Cardinality.** Normalization keeps routes bounded. A daily job checks how
   many distinct routes each project produces and flags any project whose paths
   aren't normalizing, so an operator can add a rule.
+- **Self-reported.** The spans come from the project's own collector, so SES
+  can't see the requests behind them. API figures are labeled as reported by
+  the project wherever they're shown, and the daily anomaly checks cover them
+  (section 3.5).
 
 ### 3.3 Dashboards and the metrics API (flows 3 and 4)
 
@@ -436,9 +449,11 @@ gigabytes. A load test at the target volume is part of milestone 2.
   refreshed every hour: for each project and each range (7D, 30D, 90D, 12M),
   the operator table columns. Unique visitors don't add up across days, so the
   rollup stores per-range values rather than daily sums. 24H is queried live.
-  Web figures leave out suspect traffic, and the bot share (rejected and
-  suspect events, section 3.5) is shown next to them. Projects above 15% bot
-  share or 1.5% error rate are flagged, as in the demo.
+  Web figures leave out suspect traffic, and the suspect share is shown next
+  to them as Bot % (section 3.5). Rejected posts are shown separately and
+  never flag a project. Projects whose Bot % is above 15%, or whose error rate
+  is above 1.5%, are flagged for review, as in the demo. API figures are
+  labeled as reported by the project's own collector.
 - **Metrics API.** Machine consumers call `GET /api/v1/...` with
   `Authorization: Bearer ses_live_...` and get the same aggregates as JSON,
   read-only.
@@ -484,8 +499,9 @@ browser sent it: whatever a browser sends, a script can send too. `Sec-Fetch-*`
 headers, `Origin` and the user agent are claims the sender makes, and
 residential proxies get past datacenter lists. So the design works in layers.
 It rejects events that didn't come from our tracker running on the visitor's
-own network, makes each fake visitor cost compute and network diversity, and
-shows SCF what is left.
+own network, limits how many visitors each network can add, counts what real
+browsers do conservatively, and shows SCF what is left. API metrics, which
+projects report themselves, are covered after the layers.
 
 **1. Trusted inputs only.** The edge rebuilds each event from an allowlist and
 pseudonymizes the address it sees on the connection, with IPv6 cut to its /64
@@ -495,16 +511,20 @@ can't work behind the pseudonym, so network checks happen at the edge.
 **2. Proof of execution.** The tracker has to run on the visitor's network
 before its events count:
 
-1. It calls `GET /c?site={id}`. The edge asks for the network's budget verdict
-   (layer 3) and returns a token: a random nonce, a difficulty, an expiry about
-   30 minutes ahead and the verdict, signed with HMAC over those values, the
-   site, the network pseudonym and a hash of the user agent. The edge stores
-   nothing for it.
+1. It calls `GET /c?site={id}`. The edge answers right away with a token: a
+   random nonce, a difficulty and an expiry about 30 minutes ahead, signed
+   with HMAC over those values, the site, the network pseudonym and a hash of
+   the user agent. It answers from the nearest Cloudflare location without
+   waiting on the Durable Object in the EU (layer 3), and stores nothing for
+   the token.
 2. The tracker searches for a number that, hashed with SHA-256 together with
-   the nonce, gives the required count of leading zero bits. It works in short
-   slices while the page is idle, so the page stays responsive and no Web
-   Worker or extra CSP entry is needed. The default difficulty is tuned to 100
-   to 300 ms on a mid-range phone.
+   the nonce, gives the required count of leading zero bits. It uses the
+   browser's own SHA-256 (WebCrypto, available on any HTTPS page), so the
+   tracker ships no hashing code, and it works in short slices while the page
+   is idle, so the page stays responsive and no Web Worker or extra CSP entry
+   is needed. The difficulty is tuned to stay under 100 ms on a mid-range
+   phone, and the pinned tracker refuses any difficulty above a cap written
+   into its code, so the server can never make visitors' devices work harder.
 3. Every event carries the token and the answer. The edge recomputes the
    pseudonym and the user-agent hash from the request and checks the signature
    against them, so a token solved on one network fails on any other. It also
@@ -514,62 +534,144 @@ before its events count:
    server-side posts are told apart: they don't have one.
 
 The token lives only in the page's memory, with no cookie and no local storage,
-and the tracker gets a new one when it expires. A visit that ends before the
-first challenge is solved isn't counted, which lowers every project's figures
-alike by a small amount. Difficulty rises to a few seconds of background work
-for networks over their budget.
+and the tracker gets a new one when it expires. A real visitor's address can
+change during a visit, when a phone moves from Wi-Fi to mobile data or a new
+connection uses IPv4 instead of IPv6. The token then fails, so the tracker gets
+a new one and sends the event again, one time. Nothing is counted twice,
+because a refused event is never forwarded.
+
+The proof of work is friction, not a cost that stops anyone: a GPU solves it
+far faster than any phone, so what limits a script is the network binding and
+the budgets in layer 3. The puzzle is kept small because its burden falls on
+real visitors. A visit that ends before the first answer isn't counted, and
+that loss is larger on slow phones and slow networks, so it isn't the same for
+every project. The edge therefore counts, per site, the challenges it issues
+and the tokens that come back with an event, and the tracker reports its solve
+time in coarse buckets, counted per site and never stored with events. The
+loss and the puzzle's cost on real devices are measured rather than assumed.
+Hashing in the browser can also look like a cryptocurrency miner, which is one
+more reason to keep the puzzle small and to run it once per token.
 
 This still doesn't prove a browser. The tracker is open source, so a script can
-reimplement the protocol. What changes is the cost: faking a visitor goes from
-setting a few headers to running the protocol and spending compute, from the
-network the token is bound to, and layer 3 limits how many visitors each
-network can add. Third-party challenges such as Turnstile or reCAPTCHA were
-ruled out. They put self-updating code on every tenant page, which the RFP
-forbids for tracking code, and they work by collecting browser and device
-signals.
+reimplement the protocol. What changes is the work: faking a visitor goes from
+setting a few headers to running the protocol from the network the token is
+bound to, and layer 3 limits how many visitors each network can add.
+Third-party challenges such as Turnstile or reCAPTCHA were ruled out. They put
+self-updating code on every tenant page, which the RFP forbids for tracking
+code, and they work by collecting browser and device signals.
 
 **3. Per-network visitor budgets.** Umami counts one visitor per pseudonym,
 user agent and day, so within one network the user agent is the whole
 fingerprint. Without a limit, one connection cycling through
 user-agent strings would add a visitor per string. The edge keeps a Durable
 Object per site and UTC day, in the EU jurisdiction, that counts distinct
-user-agent hashes per network pseudonym and gives the challenge step its
-verdict:
+user-agent hashes per network pseudonym. The edge asks it for a verdict when it
+forwards an event, in the background after answering the tracker, so the round
+trip to the EU never delays a visitor:
 
 - User agents up to the network's budget count normally. Further new ones from
   that network are suspect: their events go to the project's suspect website in
   Umami instead of the main one. Nothing is deleted.
-- Budgets depend on the kind of network, from its ASN and published lists such
-  as iCloud Private Relay's egress ranges: low for home broadband, higher for
-  mobile carriers and other shared egress, and zero for datacenters, so every
-  visitor from a datacenter is suspect. Defaults are calibrated on Skyhitz's
-  traffic in milestone 1 (for example the 99.9th percentile of distinct user
-  agents per network, site and day) and kept as operator settings.
+- Budgets depend on the kind of network, from its ASN and published lists: low
+  for home broadband; higher for mobile carriers and other shared egress, such
+  as iCloud Private Relay's published ranges; small for consumer VPNs and Tor
+  exits, which real visitors use but scripts can use just as easily; and zero
+  for cloud hosting, where scripts run, so every visitor from a cloud provider
+  is suspect. Each project's share of VPN and Tor traffic is reported, since
+  privacy-minded visitors often browse that way. Defaults are calibrated on
+  Skyhitz's traffic in milestone 1 (for example the 99.9th percentile of
+  distinct user agents per network, site and day) and kept as settings that
+  SCF approves.
 - An IPv6 connection often comes with a /56 or a /48, so the object also counts
   per /48, against its own budget. That catches a script that hops between the
   /64s of one connection.
 - Offices, campuses and conference Wi-Fi put many real people behind one
   address, which is why traffic over budget is flagged, not rejected.
-- The object holds only that day's pseudonyms and user-agent hashes, and
-  deletes them an hour after the day ends, when the pseudonym key goes. Brief
-  use of the address to prevent fraud is a legitimate interest under GDPR
-  (Recital 47), and nothing here links visitors across sites or days.
+- The object holds only that day's pseudonyms, user-agent hashes and the key
+  events each visitor has sent (layer 4), and deletes them an hour after the
+  day ends, when the pseudonym key goes. Brief use of the address to prevent
+  fraud is a legitimate interest under GDPR (Recital 47), and nothing here
+  links visitors across sites or days.
 
-**4. Anomaly checks.** A daily job compares each project with its own history
+**4. What counts.** A project controls its own pages, so it can also inflate
+its figures with real browsers: frames nobody sees, routes that change on their
+own, events fired in a loop, or traffic bought from ad networks that load its
+pages in frames on other sites. The tracker and the edge count conservatively:
+
+- A page view counts only once the page is visible, and a route change only
+  when the path changes, within the per-token rate limit. A page in a frame
+  waits until the frame is on screen, so a frame with no size or placed off
+  screen adds nothing.
+- A framed page counts only when its parent is one of the project's registered
+  domains: its own, or a partner site it lists for embeds, which operators can
+  see. The tracker takes the parent's origin from `location.ancestorOrigins`
+  where the browser has it, otherwise from the referrer. A page framed by any
+  other site, or by a parent it can't identify, is suspect.
+- Key events that SCF may compare across projects, such as `wallet_connect`,
+  count once per visitor and day. Other custom events are the project's own.
+- Bounce rate and visit duration are shown next to the visitor counts, as in
+  the demo, and the anomaly checks watch them with pages per visit, because
+  bought and scripted traffic tends to push them far from the ecosystem's.
+
+A project can still get past the frame and visibility rules on its own pages,
+by hiding a frame some other way, such as making it transparent, or by wrapping
+`fetch` to change what the tracker reports. That takes code written to deceive,
+and the traffic still has to get past the budgets and the anomaly checks
+(layers 3 and 5). A frame on the project's own site adds page views but no
+visitors.
+
+**5. Anomaly checks.** A daily job compares each project with its own history
 and with the ecosystem, and flags to operators, with the evidence: a growing
-share of datacenter, VPN or proxy networks; a user-agent or device mix far from
-the ecosystem's; traffic with no day and night cycle in its visitors'
-countries; spikes without referrers; unusual rates of zero-engagement sessions;
-and web traffic rising while on-chain activity from the project's linked
-accounts and contracts (3.4) doesn't. On-chain activity costs fees, which makes
-it the hardest signal to fake. Flags don't change any figure on their own.
+share of cloud, VPN or proxy networks; a user-agent or device mix far from the
+ecosystem's; traffic with no day and night cycle in its visitors' countries;
+spikes without referrers; bounce rates, visit durations or pages per visit far
+from the ecosystem's; a growing share of framed pages; and web traffic rising
+while on-chain activity from the project's linked accounts and contracts (3.4)
+doesn't. On-chain activity is the hardest signal to fake: SES reads it from the
+network itself, and every transaction is public and traceable to the accounts
+that paid for it. Stellar fees are low, so it can be bought too, but not
+without leaving that trail. Flags don't change any figure on their own.
 
-**5. Reporting.** Web figures leave out suspect traffic, and each project's bot
-share (rejected and suspect events over all events received) is shown next to
-them in the operator table, comparisons and the metrics API. Tenants see their
-own share, so an honest project can spot, for example, a misconfigured uptime
-monitor. The method is published. Thresholds are operator settings rather than
-code, so a project can't tune its traffic to sit just under them.
+**6. Reporting.** Web figures leave out suspect traffic. Each project's suspect
+share (suspect events over events that passed the token check) is shown next to
+them as Bot % in the operator table, comparisons and the metrics API, broken
+down by reason: over a network's budget, from cloud networks, or framed by
+another site. Rejected posts aren't part of it. Anyone can copy a site id from
+a public page and send them at no cost, so counting them would let a rival push
+any project over the flag. They are shown separately, as noise, and never flag
+a project. A rival can still add suspect traffic by running the protocol, so a
+flag asks operators to look at the evidence rather than settling anything, and
+the breakdown shows where the traffic came from. Tenants see their own share,
+so an honest project can spot, for example, a misconfigured uptime monitor.
+The method is published. Thresholds are settings rather than code, so a
+project can't tune its traffic to sit just under them.
+
+**API metrics.** The layers above cover web events. API metrics come from the
+project's own collector, so a project could report requests that never
+happened, and the edge has nothing to check them against. API figures are
+therefore labeled as reported by the project in the operator table,
+comparisons and the metrics API. The daily checks cover them too, flagging API
+volume that rises while web visitors and on-chain activity don't, traffic with
+no day and night cycle, latency that stays flat at any volume, and new routes
+that take over most of the traffic. The published method ranks the three kinds
+of figures by how hard they are to fake: on-chain activity, which SES reads
+from the network; web figures, which SES measures at its edge; and API figures,
+which the project reports.
+
+**Who sets the rules.** Skyhitz runs the service until handover and is also
+one of the projects it measures, so the rules don't rely on trusting Skyhitz:
+
+- Thresholds and network budgets change only when an SCF operator approves the
+  change in the operator console. Skyhitz can see these settings, unlike other
+  projects, and its figures go through the same checks as everyone else's.
+- Operator accounts belong to SCF or to Skyhitz, which needs them for support.
+  No operator can approve anything for their own project, such as a contract
+  link for Skyhitz.
+- The audit log records every operator action and setting change, with the old
+  and new values, and SCF operators can read all of it. Code and infrastructure
+  changes are public in the repository.
+- A flagged project sees the flag and its evidence in its dashboard and can ask
+  SCF for a review, with the same evidence in front of both.
 
 **Testing.** Before the mainnet launch in milestone 3, we run this test against
 staging and publish the results:
@@ -579,14 +681,22 @@ staging and publish the results:
 | Server-side posts with a forged `Origin`, `Sec-Fetch-*` headers and browser user agents | All rejected: no token |
 | Body fields that override the request (`ip`, `userAgent`, `timestamp`, `device`) | Ignored |
 | A script that implements the challenge, from one address, rotating user agents | Every visitor past the budget is suspect |
-| The same script from datacenter networks | Every visitor is suspect |
+| The same script from cloud networks | Every visitor is suspect |
+| The same script through consumer VPN exits | Visitors past the small VPN budget are suspect, and the project's VPN share rises |
+| The project's pages framed by another site | Suspect, since the parent isn't registered. Frames off screen or with no size send nothing. |
+| A page that fires `wallet_connect` in a loop | Counted once per visitor and day |
+| A rival sending rejected posts with a project's site id | Bot % unchanged, the posts shown as noise |
+| A real visitor moving from Wi-Fi to mobile data mid-visit | Events still counted, after one new challenge |
 | Headless browsers through residential proxies | Detection rate published as measured |
 
 **What remains.** Real browsers driven through residential proxies can pass
-every per-request check. Each fake visitor then costs a proxy connection and a
+every per-request check, and so can visits a project pays for on its own
+pages. Each fake visitor then costs a proxy connection or a paid visit and a
 browser run, the traffic tends to show up in the anomaly checks, and it creates
-no on-chain activity. The published method says so, rather than claiming the
-figures can't be inflated.
+no on-chain activity. A project can also get past the frame and visibility
+rules by writing code on its own pages to deceive the tracker. API figures can
+only be checked for anomalies, never verified. The published method says so,
+rather than claiming the figures can't be inflated.
 
 ## 4. Sign-in with Stellar
 
@@ -688,19 +798,19 @@ The `ses` database:
 
 | Table | Key columns | Notes |
 | --- | --- | --- |
-| `projects` | `id` (slug, the tracker's `data-site`), name, category, domain, contact email, web and API flags, status, Umami website ids | Status is `pending`, `active` or `removed`. Each project has a main website in Umami and a suspect one for traffic over its network budget (3.5). |
+| `projects` | `id` (slug, the tracker's `data-site`), name, category, domain, embed domains, contact email, web and API flags, status, Umami website ids | Status is `pending`, `active` or `removed`. Embed domains are partner sites allowed to frame the project's pages. Each project has a main website in Umami and a suspect one for traffic held back by the checks in 3.5. |
 | `members` | project id, account (`G...` or `C...`), role | Role is `owner` or `member` |
-| `operators` | account, added by, added at | |
+| `operators` | account, organization, added by, added at | Organization is `scf` or `skyhitz`. Threshold and budget changes need an `scf` operator's approval (3.5). |
 | `linked_addresses` | project id, address, kind, verified by, sync cursor | Kind is `account` or `contract` |
 | `ingest_keys` | project id, prefix, key hash, created at, revoked at | |
 | `api_keys` | prefix, key hash, label, created by, created at, revoked at | Label such as "SCF traction review" |
 | `api_metrics_hourly` | tenant, hour, service, span kind, method, route, status code, Stellar API and method, requests, latency sum, latency buckets | Partitioned by month, see 3.2 |
 | `erasure_requests` | id (`ER-0013`), project id, scope, target, status, requested by | Status is `queued` or `completed` |
-| `settings` | enrollment mode | `self` or `approval` |
+| `settings` | enrollment mode, inflation thresholds, network budgets | Enrollment mode is `self` or `approval`. A threshold or budget change waits for an SCF operator's approval. |
 | `rollups` | project id, range, operator table columns, computed at | Refreshed hourly |
 | `onchain_daily` | project id, day, transactions, operations, contract events, unique accounts | |
 | `auth_nonces` | nonce, expires at | One-time challenge nonces |
-| `audit_log` | actor, action, target, at | Operator and owner actions |
+| `audit_log` | actor, action, target, old and new values, at | Operator and owner actions and setting changes. SCF operators can read all of it. |
 
 ## 7. Privacy and data handling
 
@@ -739,9 +849,10 @@ The `ses` database:
 - **Data residency.** All stored data stays in Frankfurt, and the edge buffer is
   an R2 bucket restricted to the EU. The edge processes requests worldwide but
   stores nothing else: KV holds only the site registry, key hashes and the
-  daily pseudonym key, Analytics Engine holds only rejection counts per site,
-  and a Durable Object per site and day, in the EU jurisdiction, holds that
-  day's network pseudonyms and user-agent hashes until an hour after the day
+  daily pseudonym key, Analytics Engine holds only counts per site (rejections,
+  challenges and solve-time buckets), and a Durable Object per site and day,
+  in the EU jurisdiction, holds that day's network pseudonyms, user-agent
+  hashes and the key events each visitor has sent until an hour after the day
   ends.
 
 **Consent and jurisdictions.** The RFP asks for GDPR compliance without a
@@ -842,7 +953,7 @@ in the monorepo, so SCF can rebuild the whole system from it.
 | Pseudonym key | Daily | Writes the next UTC day's key to KV, set to expire an hour after that day ends |
 | KV sync | On every change, plus an hourly full pass | Site registry, key hashes and project status |
 | Cardinality check | Daily | Flags projects whose routes aren't normalizing |
-| Anomaly checks | Daily | Flags projects whose web traffic looks inflated (section 3.5) |
+| Anomaly checks | Daily | Flags projects whose web or API traffic looks inflated (section 3.5) |
 
 **CI/CD** (planned). GitHub Actions runs lint, typecheck, tests, builds,
 `otelcol validate` and the ad-blocker check on tracker names on every pull
@@ -866,6 +977,10 @@ final tranche, then hand it over.
 | Dashboard availability | 99.90% | The app is static on the edge. The origin uses managed PostgreSQL with point-in-time recovery and can be rebuilt from the monorepo. |
 | Critical and high vulnerabilities | Patched within 24 hours | Automated dependency and container image scanning, with alerts to the maintainers |
 | Support tickets | Answered within 5 business days, resolved within 10 | Public GitHub issue tracker |
+
+During the window, Skyhitz runs the service and is also one of the projects it
+measures. SCF approves changes to the inflation thresholds and network budgets,
+and can read the audit log of every operator action (section 3.5).
 
 **Handover**, between months 6 and 12 of the service window, when SCF decides:
 
@@ -936,14 +1051,14 @@ screens. These are the changes:
 | Decision | Why | Trade-off |
 | --- | --- | --- |
 | Umami for web analytics | It's cookieless and privacy-first, MIT-licensed, built for many sites under one operator, and light to run on just TypeScript and PostgreSQL, so we can offer it free to every SCF project. | Its defaults are looser than our promise (region and city, monthly salt), so the edge and configuration enforce the stricter rules. |
-| API metrics derived from spans in our collector | Projects already export traces. Adding an exporter needs no code changes and keeps their APM. | Spans travel over the network, and counts depend on unsampled spans (see 3.2). |
+| API metrics derived from spans in our collector | Projects already export traces. Adding an exporter needs no code changes and keeps their APM. | Spans travel over the network, and counts depend on unsampled spans (see 3.2). The spans come from the project's own systems, so SES can check the figures for anomalies but can't verify them, and labels them that way (3.5). |
 | PostgreSQL for API metrics | The RFP specifies it. Its target of about 1 million requests a day is small for PostgreSQL once the collector has done the counting, and one database is simpler to back up, run and hand over. | The collector has no PostgreSQL exporter, so we maintain a small writer. A dedicated time-series database such as VictoriaMetrics would scale further, but it adds a second datastore. |
 | Privacy enforced at the edge, not by patching Umami | Umami stays upstream and easy to upgrade, and full IPs never reach the origin. | Relies on Umami's documented settings, which must be rechecked on every Umami upgrade. |
 | Static web app with a separate API, on one domain | The app is fully prerendered, so static assets are fast and simple. We tried the OpenNext adapter for running Next.js on Workers, and requests hung with Next.js 16.4. | Data loads in the browser after sign-in, so screens need loading states. |
 | Sign-in with SEP-10, then SEP-45 | Identities match the accounts projects already use with SCF, and there are no passwords to store. | Every user needs a Stellar wallet, which fits this audience. |
 | One EU region for storage, with an EU buffer at the edge | Matches the data residency in the compliance statement. The edge keeps ingestion fast worldwide and available during origin outages. | Dashboards depend on the single origin, which is why their target is 99.9% rather than 99.99%. |
 | A dedicated, transferable domain from the first real tag | Tracker tags, tenant CSPs and collector configs all embed the hostname, and redirects break them (tested, see section 8). Owning the domain turns handover into a transfer that projects don't notice. | One more domain and registrar account to run. The demo stays on skyhitz.io. |
-| Inflation defense built from allowlisted inputs, proof of execution and per-network budgets, not a third-party challenge | Self-contained in the pinned tracker and the edge, reads no device characteristics, and covers both parts of the RFP's minimum: browser execution versus server-side posts, and many fingerprints from one address. | It can't prove a real browser. Real browsers on residential proxies remain possible, and the anomaly checks and the on-chain comparison are the answer to them. |
+| Inflation defense built from allowlisted inputs, proof of execution, per-network budgets and conservative counting, not a third-party challenge | Self-contained in the pinned tracker and the edge, reads no device characteristics, and covers both parts of the RFP's minimum: browser execution versus server-side posts, and many fingerprints from one address. Its thresholds change only with SCF's approval. | It can't prove a real browser. Real browsers on residential proxies and visits a project pays for remain possible, and the anomaly checks and the on-chain comparison are the answer to them. |
 
 ## 13. Order of work
 
@@ -951,14 +1066,14 @@ screens. These are the changes:
 | --- | --- | --- | --- |
 | 0, done | | Web app on demo data, deployed | Live at stellarstats.skyhitz.io |
 | 1 (tranche 1) | Dec 18, 2026 | Service domain, EU infrastructure as code, edge gateway with the field allowlist, tracker, Umami, SEP-10 sign-in, enrollment | Skyhitz sends real web data, tenant web dashboard on live data |
-| 2 (tranche 2) | Jan 18, 2027 | OTLP ingestion, collector, metrics writer, API dashboard, Stellar call instrumentation, Wallets Kit events, challenge tokens and per-network budgets | Skyhitz's API metrics live, instrumentation published on npm, inflation defense live |
-| 3 (tranche 3) | Feb 18, 2027 | Operator console and metrics API on live data, on-chain activity, erasure and retention, edge buffer, monitoring, anomaly checks, documentation | Inflation test published, then mainnet launch with at least 3 SCF projects on web analytics and 1 on API analytics |
+| 2 (tranche 2) | Jan 18, 2027 | OTLP ingestion, collector, metrics writer, API dashboard, Stellar call instrumentation, Wallets Kit events, challenge tokens, per-network budgets, and the counting rules for frames, visibility and key events | Skyhitz's API metrics live, instrumentation published on npm, inflation defense live |
+| 3 (tranche 3) | Feb 18, 2027 | Operator console and metrics API on live data, on-chain activity, erasure and retention, edge buffer, monitoring, anomaly checks on web and API traffic, SCF approval of threshold changes, audit log and appeals, documentation | Inflation test published, then mainnet launch with at least 3 SCF projects on web analytics and 1 on API analytics |
 | Service window | 12 months from SCF's approval of tranche 3 | Hosting, support and security patches | Service levels in section 9 |
 | Handover | Months 6 to 12 of the window | Repository, infrastructure, data and domain | SCF runs the service |
 
-The challenge protocol ships before any project other than Skyhitz installs the
-tracker. The tag is pinned, so adding it later would mean every project
-changing its tag.
+The challenge protocol, its difficulty cap and the frame and visibility rules
+ship before any project other than Skyhitz installs the tracker. They live in
+the pinned tag, so adding them later would mean every project changing its tag.
 
 ## 14. Open questions and risks
 
@@ -986,9 +1101,14 @@ changing its tag.
    only when no country
    header is present or the event body carries an `ip`, which the edge never
    forwards. A spike on the pinned version has to confirm it.
-9. **Inflation thresholds.** Network budgets and difficulty levels (section
-   3.5) are first calibrated on one project's traffic and need review once
-   more projects are live.
+9. **Inflation thresholds.** Network budgets and the puzzle's difficulty
+   (section 3.5) are first calibrated on one project's traffic and need review
+   once more projects are live. The lists that tell consumer VPN and Tor exits
+   apart from cloud hosting must be free to use, since a paid list would add a
+   running cost that SCF inherits at handover. Tor's exit list is public. Which
+   VPN list is good enough is open.
+10. **Approvals at SCF.** Which SCF role approves threshold and budget changes
+    and reviews appeals, and how quickly (section 3.5).
 
 ## Appendix A. RFP requirements
 

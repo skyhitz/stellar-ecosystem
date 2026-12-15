@@ -152,8 +152,9 @@ export function GlobalScreen() {
         </Card>
 
         <div className={text.note}>
-          Bot % is the share of events rejected by browser-execution checks and IP/fingerprint heuristics. Values above{" "}
-          {BOT_SHARE_FLAG}% are flagged.
+          Bot % is the share of events that passed the browser-execution check but were held back as suspect, for
+          example over the budget for their network. Posts rejected outright are counted separately and never flag a
+          project. Values above {BOT_SHARE_FLAG}% are flagged for review.
         </div>
       </section>
     </>
