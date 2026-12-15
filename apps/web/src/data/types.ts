@@ -16,7 +16,7 @@ export interface Project {
   bounceRate: number;
   /** Average session length in seconds. */
   sessionSeconds: number;
-  /** Percent of events rejected as bot traffic. */
+  /** Percent of token-checked events held back as suspect. Rejected posts are not included. */
   botShare: number;
   /** 0 means the project has not instrumented its API. */
   apiRequests: number;
