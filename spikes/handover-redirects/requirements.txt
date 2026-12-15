@@ -1,0 +1,9 @@
+# Versions behind the results in README.md (December 15, 2026). The two 0.67b1
+# packages hold the transport, which turns redirects off, and the status check,
+# which counts any status below 400 as success.
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-exporter-otlp-common==0.67b1
+opentelemetry-exporter-http-transport==0.67b1
+requests==2.34.2
+urllib3==2.8.1

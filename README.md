@@ -24,9 +24,13 @@ them as follows:
 ```
 apps/
   web/        Next.js app: public site, tenant dashboards, operator console
+spikes/
+  handover-redirects/  What a redirect from an old domain does to each kind of traffic
 ```
 
 Services and infrastructure will sit alongside `apps/web` as they are added.
+`spikes/` holds standalone experiments behind design decisions. They aren't
+part of the pnpm workspace, and each has its own instructions.
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) describes the full planned
 system: ingestion, the OpenTelemetry pipeline, sign-in with Stellar, tenant
 isolation, privacy handling and deployment.
@@ -70,8 +74,9 @@ Wrangler needs to be signed in (`npx wrangler login`) or given
 
 These are placeholders in the UI today:
 
-- The domain `stellarstats.example`, the tracker script versions (`v1.4.2`,
-  `v1.5.0`) and the integrity hash, in `apps/web/src/data/setup.ts`.
+- The domain `stellarstats.example`, which stands for the dedicated service
+  domain (see `docs/ARCHITECTURE.md`, section 8), the tracker script versions
+  (`v1.4.2`, `v1.5.0`) and the integrity hash, in `apps/web/src/data/setup.ts`.
 - The compliance statement (data residency, opt-in jurisdictions, retention)
   and the session-hash wording, in `apps/web/src/data/privacy.ts`. The UI marks
   the statement as a draft.
