@@ -1,0 +1,30 @@
+# A project's own Collector, with its second exporter pointed at the old host,
+# which redirects. Defaults are kept (sending queue and retry on), as a project
+# would run it. The exporter type is `otlphttp`, the name every Collector
+# version accepts; v0.144 and later also call it `otlp_http`.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+exporters:
+  otlphttp/old308:
+    endpoint: http://localhost:8002/otlp308
+    headers:
+      x-tenant-key: ses_ingest_test
+      authorization: Bearer metrics-key
+  otlphttp/old301:
+    endpoint: http://localhost:8002/otlp301
+    headers:
+      x-tenant-key: ses_ingest_test
+      authorization: Bearer metrics-key
+
+service:
+  pipelines:
+    traces/old308:
+      receivers: [otlp]
+      exporters: [otlphttp/old308]
+    traces/old301:
+      receivers: [otlp]
+      exporters: [otlphttp/old301]

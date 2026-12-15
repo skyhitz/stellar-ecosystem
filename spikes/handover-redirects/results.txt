@@ -1,0 +1,149 @@
+servers up: tenant :8001, old :8002, new :8003
+## Browser
+Chromium 158.0.8127.88
+
+=== A. Tracker-style JSON POST, straight to the new host (control)
+  page result: {"ok":true,"status":202,"redirected":false,"finalUrl":"http://127.0.0.1:8003/e","violations":[]}
+  servers saw: 
+    NEW OPTIONS /e  Origin=http://localhost:8001  bytes=0
+    NEW POST /e  Origin=http://localhost:8001  bytes=52
+
+=== B. Tracker-style JSON POST to the old host, which answers 308
+  page result: {"ok":false,"error":"TypeError: Failed to fetch","violations":[]}
+  servers saw: 
+    OLD OPTIONS /e  Origin=http://localhost:8001  bytes=0
+  browser said:
+    [console.error] Access to fetch at 'http://localhost:8002/e' from origin 'http://localhost:8001' has been blocked by CORS policy: Response to preflight request doesn't pass access control check: Redirect is not allowed for a preflight request.
+    [javascript.error] Access to fetch at 'http://localhost:8002/e' from origin 'http://localhost:8001' has been blocked by CORS policy: Response to preflight request doesn't pass access control check: Redirect is not allowed for a preflight request.
+    [console.error] Failed to load resource: net::ERR_FAILED
+    [network.error] Failed to load resource: net::ERR_FAILED
+
+=== C. Simple text/plain POST to the old host, 308 carries ACAO
+  page result: {"ok":true,"status":202,"redirected":true,"finalUrl":"http://127.0.0.1:8003/e","violations":[]}
+  servers saw: 
+    OLD POST /e  Origin=http://localhost:8001  bytes=1
+    NEW POST /e  Origin=null  bytes=1
+
+=== D. Simple text/plain POST to the old host, 308 without ACAO
+  page result: {"ok":false,"error":"TypeError: Failed to fetch","violations":[]}
+  servers saw: 
+    OLD POST /e-noacao  Origin=http://localhost:8001  bytes=1
+  browser said:
+    [console.error] Access to fetch at 'http://localhost:8002/e-noacao' from origin 'http://localhost:8001' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.
+    [javascript.error] Access to fetch at 'http://localhost:8002/e-noacao' from origin 'http://localhost:8001' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.
+    [console.error] Failed to load resource: net::ERR_FAILED
+    [network.error] Failed to load resource: net::ERR_FAILED
+
+=== E. sendBeacon to the old host, 308
+  page result: {"queued":true}
+  servers saw: 
+    OLD POST /e  Origin=http://localhost:8001  bytes=1
+    NEW POST /e  Origin=null  bytes=1
+
+=== F. Tenant CSP connect-src names only the old host; simple POST, 308
+  page result: {"ok":false,"error":"TypeError: Failed to fetch","violations":[{"blockedURI":"http://localhost:8002/e","directive":"connect-src"}]}
+  servers saw: 
+    OLD POST /e  Origin=http://localhost:8001  bytes=1
+  browser said:
+    [console.error] Connecting to 'http://127.0.0.1:8003/e' violates the following Content Security Policy directive: "connect-src 'self' http://localhost:8002". The action has been blocked.
+    [security.error] Connecting to 'http://127.0.0.1:8003/e' violates the following Content Security Policy directive: "connect-src 'self' http://localhost:8002". The action has been blocked.
+
+=== G. SRI script tag straight from the new host (control)
+  page result: {"loaded":true,"trackerSrc":"http://127.0.0.1:8003/v/app.js","violations":[]}
+  servers saw: 
+    NEW GET /v/app.js  Origin=http://localhost:8001  bytes=0
+
+=== H. SRI script tag via the old host, 301 carries ACAO
+  page result: {"loaded":true,"trackerSrc":"http://localhost:8002/v/app.js","violations":[]}
+  servers saw: 
+    OLD GET /v/app.js  Origin=http://localhost:8001  bytes=0
+    NEW GET /v/app.js  Origin=null  bytes=0
+
+=== I. SRI script tag via the old host, 301 without ACAO
+  page result: {"loaded":false,"violations":[]}
+  servers saw: 
+    OLD GET /v/app-noacao.js  Origin=http://localhost:8001  bytes=0
+  browser said:
+    [console.error] Access to script at 'http://localhost:8002/v/app-noacao.js' from origin 'http://localhost:8001' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.
+    [javascript.error] Access to script at 'http://localhost:8002/v/app-noacao.js' from origin 'http://localhost:8001' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.
+    [console.error] Failed to load resource: net::ERR_FAILED
+    [network.error] Failed to load resource: net::ERR_FAILED
+
+=== J. Tenant CSP script-src names only the old host; SRI script, 301
+  page result: {"loaded":false,"violations":[{"blockedURI":"http://localhost:8002/v/app.js","directive":"script-src-elem"}]}
+  servers saw: (nothing)
+  browser said:
+    [console.error] Loading the script 'http://127.0.0.1:8003/v/app.js' violates the following Content Security Policy directive: "script-src 'self' 'unsafe-inline' http://localhost:8002". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.
+    [security.error] Loading the script 'http://127.0.0.1:8003/v/app.js' violates the following Content Security Policy directive: "script-src 'self' 'unsafe-inline' http://localhost:8002". Note that 'script-src-elem' was not explicitly set, so 'script-src' is used as a fallback. The action has been blocked.
+
+## Server-side client with browser headers
+POST /e Origin=https://registered-tenant.example Sec-Fetch-Site=cross-site Sec-Fetch-Mode=cors Sec-Fetch-Dest=empty
+  UA=Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1
+POST /e Origin=https://registered-tenant.example Sec-Fetch-Site=cross-site Sec-Fetch-Mode=cors Sec-Fetch-Dest=empty
+  UA=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36
+POST /e Origin=https://registered-tenant.example Sec-Fetch-Site=cross-site Sec-Fetch-Mode=cors Sec-Fetch-Dest=empty
+  UA=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36
+
+## OpenTelemetry JS exporters
+spans to export: 1
+OpenTelemetry JS exporters 0.302.0
+
+[otlp-http (JSON)] straight to the new host (control)
+  export result: SUCCESS
+  servers saw:
+    NEW POST /otlp/v1/traces bytes=611 x-tenant-key=yes authorization=yes
+
+[otlp-http (JSON)] old host answers 308
+  export result: FAILED - Permanent Redirect
+  servers saw:
+    OLD POST /otlp308/v1/traces bytes=611 x-tenant-key=yes authorization=yes
+
+[otlp-http (JSON)] old host answers 301
+  export result: FAILED - Moved Permanently
+  servers saw:
+    OLD POST /otlp301/v1/traces bytes=611 x-tenant-key=yes authorization=yes
+
+[otlp-proto] straight to the new host (control)
+  export result: SUCCESS
+  servers saw:
+    NEW POST /otlp/v1/traces bytes=251 x-tenant-key=yes authorization=yes
+
+[otlp-proto] old host answers 308
+  export result: FAILED - Permanent Redirect
+  servers saw:
+    OLD POST /otlp308/v1/traces bytes=251 x-tenant-key=yes authorization=yes
+
+[otlp-proto] old host answers 301
+  export result: FAILED - Moved Permanently
+  servers saw:
+    OLD POST /otlp301/v1/traces bytes=251 x-tenant-key=yes authorization=yes
+
+## OpenTelemetry Python exporter
+opentelemetry-exporter-otlp-proto-http 1.46.1
+
+[python otlp-proto-http] straight to the new host (control)
+  export result: SUCCESS
+  servers saw:
+    NEW POST /otlp/v1/traces bytes=318 x-tenant-key=yes authorization=yes
+
+[python otlp-proto-http] old host answers 308
+  export result: SUCCESS
+  servers saw:
+    OLD POST /otlp308/v1/traces bytes=318 x-tenant-key=yes authorization=yes
+
+[python otlp-proto-http] old host answers 301
+  export result: SUCCESS
+  servers saw:
+    OLD POST /otlp301/v1/traces bytes=318 x-tenant-key=yes authorization=yes
+
+## OpenTelemetry Collector
+app -> its own collector: SUCCESS
+servers saw:
+  OLD POST /otlp308/v1/traces bytes=291 x-tenant-key=yes authorization=yes
+  OLD POST /otlp301/v1/traces bytes=291 x-tenant-key=yes authorization=yes
+  NEW POST /otlp/v1/traces?via=308 bytes=291 x-tenant-key=yes authorization=yes
+  NEW GET /otlp/v1/traces?via=301 bytes=23 x-tenant-key=yes authorization=yes
+collector log (warnings and errors):
+  2026-12-15T21:40:39.966Z	warn	builders/builders.go:40	"otlphttp" alias is deprecated; use "otlp_http" instead	{"resource": {"service.instance.id": "846d7cef-01a4-4555-9e6c-b10bc7b38093", "service.name": "otelcol-redirect-test", "service.version": ""}, "otelcol.component.id": "otlphttp/old301", "otelcol.component.kind": "exporter", "otelcol.signal": "traces"}
+  2026-12-15T21:40:39.967Z	warn	builders/builders.go:40	"otlphttp" alias is deprecated; use "otlp_http" instead	{"resource": {"service.instance.id": "846d7cef-01a4-4555-9e6c-b10bc7b38093", "service.name": "otelcol-redirect-test", "service.version": ""}, "otelcol.component.id": "otlphttp/old308", "otelcol.component.kind": "exporter", "otelcol.signal": "traces"}
+  2026-12-15T21:40:40.108Z	error	internal/queue_sender.go:57	Exporting failed. Dropping data.	{"resource": {"service.instance.id": "846d7cef-01a4-4555-9e6c-b10bc7b38093", "service.name": "otelcol-redirect-test", "service.version": ""}, "otelcol.component.id": "otlphttp/old301", "otelcol.component.kind": "exporter", "otelcol.signal": "traces", "error": "not retryable error: Permanent error: rpc error: code = Unknown desc = error exporting items, request to http://127.0.0.1:8003/otlp/v1/traces?via=301 responded with HTTP Status Code 405, Message=, Details=[]", "dropped_items": 1}

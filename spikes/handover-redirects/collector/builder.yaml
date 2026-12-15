@@ -1,0 +1,10 @@
+# A minimal Collector for the redirect test: the OTLP receiver and the OTLP/HTTP
+# exporter, at the versions of Collector release v0.167.0.
+dist:
+  name: otelcol-redirect-test
+  description: Collector with only the OTLP receiver and the OTLP/HTTP exporter, for redirect tests
+  output_path: ./build/otelcol
+receivers:
+  - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v1.73.0
+exporters:
+  - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter v0.167.0

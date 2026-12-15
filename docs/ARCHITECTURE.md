@@ -1,11 +1,15 @@
 # Stellar Ecosystem Stats: technical architecture
 
-> **Status, November 2026.** The web app is live at https://stellarstats.skyhitz.io
+> **Status, December 2026.** The web app is live at https://stellarstats.skyhitz.io
 > on demo data. Everything else in this document is the planned design: event
 > ingestion, the OpenTelemetry pipeline, sign-in, tenant isolation, the metrics
 > API and on-chain activity. Each component below is marked live or planned.
 > The API metrics path in section 3.2 (collector config, metrics writer and SQL)
 > was tested end to end with OpenTelemetry Collector v0.165 and PostgreSQL 16.
+>
+> Production will run on a dedicated domain that can be handed over to SCF
+> (section 8). Until it is registered, this document writes it as
+> `stellarstats.example`.
 >
 > This design answers SCF's RFP "Web and API Analytics for Stellar Ecosystem
 > Projects". [Appendix A](#appendix-a-rfp-requirements) maps each requirement to
@@ -57,8 +61,9 @@ It measures two things:
    a visitor across sites or days.
 2. One snippet per project: a script tag for websites, a few lines of collector
    config for APIs.
-3. Comparable numbers: every project is measured the same way, so the operator
-   table compares like with like.
+3. Comparable numbers: every project is measured the same way, and traffic that
+   looks inflated is rejected or flagged by the same rules (section 3.5), so the
+   operator table compares like with like.
 4. Strict tenant isolation: a project sees only its own data.
 5. Stellar-native identity: sign in with a Stellar account, no passwords.
 6. Free for projects and SCF, and cheap enough to run that it stays that way.
@@ -66,7 +71,7 @@ It measures two things:
 8. Reliable: 99.99% ingestion and 99.9% dashboard availability during the
    service window (section 9).
 9. Easy to hand over: one monorepo with infrastructure-as-code, so SCF can
-   rebuild everything from it.
+   rebuild everything from it, and a domain that moves to SCF with it.
 
 **Non-goals**
 
@@ -85,9 +90,9 @@ flowchart TB
   service["Project's API<br/>with its OTel Collector"]
   visitor["Visitor's browser<br/>on a project's site"]
 
-  subgraph cf["Cloudflare edge: stellarstats.skyhitz.io"]
+  subgraph cf["Cloudflare edge: service domain"]
     webapp["Web app<br/>static export"]
-    gateway["Edge Worker<br/>/e, /otlp, /api"]
+    gateway["Edge Worker<br/>/c, /e, /otlp, /api"]
     files["Tracker script<br/>and stellar.toml"]
   end
 
@@ -133,7 +138,8 @@ The system has three zones:
 - **Cloudflare edge** (global). Serves the web app and the tracker, and is the
   only public entry point. It filters events, checks keys and forwards requests
   to the origin. It keeps no event data, apart from a buffer in an EU-only
-  storage bucket while the origin is unreachable.
+  storage bucket while the origin is unreachable and the current day's
+  per-network visitor counts, also kept in the EU (section 3.5).
 - **Origin in Frankfurt** (EU). Runs the analytics engines and the SES API and
   holds all stored data. It has no public ports: Cloudflare Tunnel connects it
   to the edge.
@@ -143,8 +149,8 @@ The system has three zones:
 | Component | Technology | Responsibility | Status |
 | --- | --- | --- | --- |
 | Web app | Next.js 16, React 19, TypeScript, CSS Modules, static export | Public site, tenant dashboards, operator console | Live, demo data |
-| Edge Worker | Cloudflare Workers, Workers KV, R2 (EU), Workers Analytics Engine | Serves static files, event gateway, OTLP gateway, buffer during origin outages, proxy to the SES API | Planned |
-| Tracker | Small browser script built from Umami's MIT-licensed tracker | Sends page views and custom events | Planned |
+| Edge Worker | Cloudflare Workers, Workers KV, Durable Objects (EU), R2 (EU), Workers Analytics Engine | Serves static files, event gateway with challenge tokens and per-network budgets, OTLP gateway, buffer during origin outages, proxy to the SES API | Planned |
+| Tracker | Small browser script built from Umami's MIT-licensed tracker | Answers the edge's challenge, then sends page views and custom events | Planned |
 | Umami | Umami, self-hosted at a pinned version | Stores web events, computes web stats | Planned |
 | OpenTelemetry Collector | Custom collector build (core and contrib components) | Turns project spans into request counts and latency histograms, then drops the spans | Planned, tested end to end |
 | SES API | TypeScript on Node.js | SEP-10 sign-in, tenancy, enrollment, keys, erasure, read API, metrics writer, scheduled jobs | Planned, writer prototyped |
@@ -155,7 +161,7 @@ The system has three zones:
 ### 3.1 Web events (flow 1)
 
 1. **Load.** The project's page loads the tracker from
-   `https://stellarstats.skyhitz.io/v/{version}/app.js`. Every version has its
+   `https://stellarstats.example/v/{version}/app.js`. Every version has its
    own immutable URL, the tag carries a Subresource Integrity hash, and the
    script never loads other code, so it can't change under a project without
    them editing the tag. Each release's hash is published in the changelog. The
@@ -164,6 +170,8 @@ The system has three zones:
 2. **Send.** The tracker posts page views (client-side route changes included,
    through the History API) and custom events to `POST /e`, tagged with the
    project's `data-site` id.
+   - Before its first event on a page, it gets a challenge from `GET /c` and
+     solves it. Every event carries the answer (section 3.5).
    - It reads only the page URL and the referrer. It never reads screen size or
      language.
    - It sends nothing when the visitor has opted out (a flag set only when they
@@ -176,12 +184,18 @@ The system has three zones:
    | Step | What happens |
    | --- | --- |
    | Site check | Looks up `data-site` in KV. The site must be active, and the request's `Origin` must match the domain registered at enrollment. |
-   | Browser check | Rejects requests without browser fetch metadata (`Sec-Fetch-*` headers), with bot user agents or from known datacenter networks, and applies rate limits. This is the "events are only accepted from browser execution" rule on the Setup screen. Each rejection is counted per site and reason in Workers Analytics Engine, and that count is the operator table's Bot % column. |
-   | Allowlist fields | Keeps the page path but drops the query string and fragment, and reduces the referrer to its domain. Drops page title, screen size, language and Umami's visitor `id` field if a modified tracker sends them. Only the `event` type is accepted, so `identify` calls are refused. |
-   | Pseudonymize | Replaces the visitor's IP with HMAC-SHA-256 over the site id and the IP, keyed with a random key for the current UTC day. The SES API creates each day's key in advance, and KV deletes it one hour after its day ends. Once the key is gone, nobody, including us, can map a stored session back to an IP. |
+   | Request checks | Rejects user agents on Umami's own bot list (`isbot`) and requests without browser fetch metadata (`Sec-Fetch-*` headers), and applies rate limits. These are cheap filters for crawlers and careless scripts, not proof: a server-side client can send any header (section 3.5). |
+   | Token check | Requires a valid challenge token for this site, network and user agent, with its proof of work. A post without one is rejected. This is how the "events are only accepted from browser execution" rule on the Setup screen is enforced (section 3.5). |
+   | Allowlist fields | Rebuilds the event from scratch: `type` (only `event`, so `identify` calls are refused), the site id, the page path without query string or fragment, the referrer's domain, and the event name and data. Nothing else is copied. Umami's API also accepts `ip`, `userAgent`, `timestamp`, `browser`, `os`, `device`, `hostname`, `id`, `salt`, `screen`, `language` and `title` in the body, and prefers several of them over the request itself, so passing any of them on would let a client choose its own IP, country, device or date. |
+   | Pseudonymize | Replaces the visitor's address with HMAC-SHA-256 over the site id and the address, keyed with a random key for the current UTC day. The address is the one Cloudflare sees on the connection, never a forwarded header, and an IPv6 address is first cut to its /64, since one device or server can hold a whole /64. The result is written as an IPv6 address in the documentation range `2001:db8::/32`, from 96 bits of the HMAC. Umami uses the country header only when the client address is a valid IP that isn't private or local, and no real visitor has an address in that range. The SES API creates each day's key in advance, and KV deletes it one hour after its day ends. Once the key is gone, nobody, including us, can map a stored session back to an IP. |
+   | Network budget | Reads the verdict the token carries: within its network's budget, or suspect (section 3.5). |
    | Country | Sets the `cf-ipcountry` header from Cloudflare's own lookup (`request.cf.country`). Region and city are never forwarded. |
-   | Forward | Sends the event to Umami's `/api/send` through the tunnel, with the pseudonym in the header Umami reads the client IP from. |
-   | Buffer | If the origin can't be reached, writes the cleaned event to an R2 bucket restricted to the EU. A job replays it when the origin is back. |
+   | Forward | Sends the event to Umami's `/api/send` through the tunnel, with the pseudonym in the header Umami reads the client IP from. The request is built from scratch, headers included, so nothing else the client sent reaches Umami. Suspect events go to the project's second website in Umami, its suspect bucket, instead of the main one. |
+   | Buffer | If the origin can't be reached, writes the cleaned event to an R2 bucket restricted to the EU, stamped with the time the edge received it. A job replays it when the origin is back, with that timestamp, so it lands in the right hour. |
+
+   Each rejection is counted per site and reason in Workers Analytics Engine.
+   Rejected and suspect events together make up the operator table's Bot %
+   column.
 
 4. **Store.** Umami derives a session from the pseudonym and the user agent,
    parses browser and device class, and writes the event to PostgreSQL. Umami
@@ -194,10 +208,14 @@ The system has three zones:
    | `DISABLE_TELEMETRY` | `1` | No calls home |
    | `PRIVATE_MODE` | `1` | Blocks Umami's external network calls |
 
-**Ad blockers.** The names `/v/{version}/app.js` and `/e` avoid the patterns ad
-blockers filter on, and CI checks them against EasyList and EasyPrivacy. A
-project that also wants to avoid blocking by domain can serve both from its own
-domain through a proxy rule.
+**Ad blockers.** The names `/v/{version}/app.js`, `/c` and `/e` avoid the
+patterns ad blockers filter on, and CI checks them against EasyList and
+EasyPrivacy. Projects don't proxy the endpoints through their own domains:
+behind a project's proxy, every event would arrive from the project's server,
+so the edge would see one network instead of the visitors' and would have to
+trust whatever address the proxy claims. If blocking by domain becomes a
+problem, a project can get a first-party hostname as a custom hostname on our
+own edge (Cloudflare for SaaS), where browsers still connect to us directly.
 
 The result: the full IP never leaves Cloudflare's edge, and sessions can't be
 linked across sites or days.
@@ -205,10 +223,12 @@ linked across sites or days.
 ### 3.2 API metrics (flow 2)
 
 1. **Export.** The project's own OpenTelemetry Collector keeps exporting to its
-   APM and adds a second exporter to `https://stellarstats.skyhitz.io/otlp`,
+   APM and adds a second exporter to `https://stellarstats.example/otlp`,
    with its ingest key in the `x-tenant-key` header. This is the snippet on the
    Setup screen. OTLP over HTTP appends the signal path, so spans arrive at
-   `/otlp/v1/traces`.
+   `/otlp/v1/traces`. The snippet names the exporter `otlphttp`, which every
+   Collector version accepts. Collector v0.144 and later call it `otlp_http`
+   and log a deprecation warning for the old name.
 2. **Check the key at the edge.** The Edge Worker hashes the key, looks the hash
    up in KV and refuses unknown or revoked keys with `401`. It applies a
    per-project rate limit and body size cap, removes the key header and adds
@@ -416,7 +436,9 @@ gigabytes. A load test at the target volume is part of milestone 2.
   refreshed every hour: for each project and each range (7D, 30D, 90D, 12M),
   the operator table columns. Unique visitors don't add up across days, so the
   rollup stores per-range values rather than daily sums. 24H is queried live.
-  Projects above 15% bot share or 1.5% error rate are flagged, as in the demo.
+  Web figures leave out suspect traffic, and the bot share (rejected and
+  suspect events, section 3.5) is shown next to them. Projects above 15% bot
+  share or 1.5% error rate are flagged, as in the demo.
 - **Metrics API.** Machine consumers call `GET /api/v1/...` with
   `Authorization: Bearer ses_live_...` and get the same aggregates as JSON,
   read-only.
@@ -449,6 +471,122 @@ gigabytes. A load test at the target volume is part of milestone 2.
   `stellar.api` (`horizon` or `rpc`) and `stellar.method` (the RPC method, or
   the Horizon route). The collector config keeps these spans, so projects see
   latency and errors on their Stellar calls separately from their own API.
+
+### 3.5 Bot mitigation and inflation
+
+SCF will use these figures in funding decisions, so the threat that matters is
+a project inflating its own numbers. It controls its own site, can read the
+open-source tracker and can run code anywhere. Crawlers, monitors and link
+previews are the easy case.
+
+Short of device attestation, no check on a single request can prove that a
+browser sent it: whatever a browser sends, a script can send too. `Sec-Fetch-*`
+headers, `Origin` and the user agent are claims the sender makes, and
+residential proxies get past datacenter lists. So the design works in layers.
+It rejects events that didn't come from our tracker running on the visitor's
+own network, makes each fake visitor cost compute and network diversity, and
+shows SCF what is left.
+
+**1. Trusted inputs only.** The edge rebuilds each event from an allowlist and
+pseudonymizes the address it sees on the connection, with IPv6 cut to its /64
+(3.1). Umami's own bot check (`isbot`) stays on. Its IP and ASN block lists
+can't work behind the pseudonym, so network checks happen at the edge.
+
+**2. Proof of execution.** The tracker has to run on the visitor's network
+before its events count:
+
+1. It calls `GET /c?site={id}`. The edge asks for the network's budget verdict
+   (layer 3) and returns a token: a random nonce, a difficulty, an expiry about
+   30 minutes ahead and the verdict, signed with HMAC over those values, the
+   site, the network pseudonym and a hash of the user agent. The edge stores
+   nothing for it.
+2. The tracker searches for a number that, hashed with SHA-256 together with
+   the nonce, gives the required count of leading zero bits. It works in short
+   slices while the page is idle, so the page stays responsive and no Web
+   Worker or extra CSP entry is needed. The default difficulty is tuned to 100
+   to 300 ms on a mid-range phone.
+3. Every event carries the token and the answer. The edge recomputes the
+   pseudonym and the user-agent hash from the request and checks the signature
+   against them, so a token solved on one network fails on any other. It also
+   checks the expiry and the proof, which costs one hash, and rate-limits
+   events per token.
+4. A post without a valid token is rejected and counted. That is how pure
+   server-side posts are told apart: they don't have one.
+
+The token lives only in the page's memory, with no cookie and no local storage,
+and the tracker gets a new one when it expires. A visit that ends before the
+first challenge is solved isn't counted, which lowers every project's figures
+alike by a small amount. Difficulty rises to a few seconds of background work
+for networks over their budget.
+
+This still doesn't prove a browser. The tracker is open source, so a script can
+reimplement the protocol. What changes is the cost: faking a visitor goes from
+setting a few headers to running the protocol and spending compute, from the
+network the token is bound to, and layer 3 limits how many visitors each
+network can add. Third-party challenges such as Turnstile or reCAPTCHA were
+ruled out. They put self-updating code on every tenant page, which the RFP
+forbids for tracking code, and they work by collecting browser and device
+signals.
+
+**3. Per-network visitor budgets.** Umami counts one visitor per pseudonym,
+user agent and day, so within one network the user agent is the whole
+fingerprint. Without a limit, one connection cycling through
+user-agent strings would add a visitor per string. The edge keeps a Durable
+Object per site and UTC day, in the EU jurisdiction, that counts distinct
+user-agent hashes per network pseudonym and gives the challenge step its
+verdict:
+
+- User agents up to the network's budget count normally. Further new ones from
+  that network are suspect: their events go to the project's suspect website in
+  Umami instead of the main one. Nothing is deleted.
+- Budgets depend on the kind of network, from its ASN and published lists such
+  as iCloud Private Relay's egress ranges: low for home broadband, higher for
+  mobile carriers and other shared egress, and zero for datacenters, so every
+  visitor from a datacenter is suspect. Defaults are calibrated on Skyhitz's
+  traffic in milestone 1 (for example the 99.9th percentile of distinct user
+  agents per network, site and day) and kept as operator settings.
+- An IPv6 connection often comes with a /56 or a /48, so the object also counts
+  per /48, against its own budget. That catches a script that hops between the
+  /64s of one connection.
+- Offices, campuses and conference Wi-Fi put many real people behind one
+  address, which is why traffic over budget is flagged, not rejected.
+- The object holds only that day's pseudonyms and user-agent hashes, and
+  deletes them an hour after the day ends, when the pseudonym key goes. Brief
+  use of the address to prevent fraud is a legitimate interest under GDPR
+  (Recital 47), and nothing here links visitors across sites or days.
+
+**4. Anomaly checks.** A daily job compares each project with its own history
+and with the ecosystem, and flags to operators, with the evidence: a growing
+share of datacenter, VPN or proxy networks; a user-agent or device mix far from
+the ecosystem's; traffic with no day and night cycle in its visitors'
+countries; spikes without referrers; unusual rates of zero-engagement sessions;
+and web traffic rising while on-chain activity from the project's linked
+accounts and contracts (3.4) doesn't. On-chain activity costs fees, which makes
+it the hardest signal to fake. Flags don't change any figure on their own.
+
+**5. Reporting.** Web figures leave out suspect traffic, and each project's bot
+share (rejected and suspect events over all events received) is shown next to
+them in the operator table, comparisons and the metrics API. Tenants see their
+own share, so an honest project can spot, for example, a misconfigured uptime
+monitor. The method is published. Thresholds are operator settings rather than
+code, so a project can't tune its traffic to sit just under them.
+
+**Testing.** Before the mainnet launch in milestone 3, we run this test against
+staging and publish the results:
+
+| Attack | Expected result |
+| --- | --- |
+| Server-side posts with a forged `Origin`, `Sec-Fetch-*` headers and browser user agents | All rejected: no token |
+| Body fields that override the request (`ip`, `userAgent`, `timestamp`, `device`) | Ignored |
+| A script that implements the challenge, from one address, rotating user agents | Every visitor past the budget is suspect |
+| The same script from datacenter networks | Every visitor is suspect |
+| Headless browsers through residential proxies | Detection rate published as measured |
+
+**What remains.** Real browsers driven through residential proxies can pass
+every per-request check. Each fake visitor then costs a proxy connection and a
+browser run, the traffic tends to show up in the anomaly checks, and it creates
+no on-chain activity. The published method says so, rather than claiming the
+figures can't be inflated.
 
 ## 4. Sign-in with Stellar
 
@@ -483,12 +621,12 @@ sequenceDiagram
 
 - **stellar.toml.** Served at `/.well-known/stellar.toml` as a static file with
   `Access-Control-Allow-Origin: *`, as SEP-1 requires. It publishes
-  `WEB_AUTH_ENDPOINT = "https://stellarstats.skyhitz.io/api/auth"` and
+  `WEB_AUTH_ENDPOINT = "https://stellarstats.example/api/auth"` and
   `SIGNING_KEY`, and later `WEB_AUTH_FOR_CONTRACTS_ENDPOINT` and
   `WEB_AUTH_CONTRACT_ID` for SEP-45.
 - **Challenge.** Built with the WebAuth helpers in `@stellar/stellar-sdk`:
   sequence number 0 so it can never execute, time bounds of 15 minutes, a
-  `stellarstats.skyhitz.io auth` manage data operation carrying a random nonce,
+  `stellarstats.example auth` manage data operation carrying a random nonce,
   and a `web_auth_domain` operation.
 - **Verification.** For an existing account, the signatures must meet the
   account's signer weights, so multisig accounts work. For an unfunded account,
@@ -526,8 +664,8 @@ Isolation is enforced in one place, the SES API, and checked at each layer:
   session, never from the request. The collector overwrites any `ses.tenant`
   attribute a project sends (tested, see 3.2).
 - **Scoped queries.** Every API metrics query filters on `tenant`, and every
-  Umami call uses the project's website id, both taken from the session by the
-  SES API. Every other PostgreSQL query filters by project too.
+  Umami call uses one of the project's website ids, both taken from the session
+  by the SES API. Every other PostgreSQL query filters by project too.
 - **Defense in depth.** The SES API's database role uses PostgreSQL row-level
   security on project data, so a query that forgets its project filter returns
   nothing.
@@ -550,7 +688,7 @@ The `ses` database:
 
 | Table | Key columns | Notes |
 | --- | --- | --- |
-| `projects` | `id` (slug, the tracker's `data-site`), name, category, domain, contact email, web and API flags, status, Umami website id | Status is `pending`, `active` or `removed` |
+| `projects` | `id` (slug, the tracker's `data-site`), name, category, domain, contact email, web and API flags, status, Umami website ids | Status is `pending`, `active` or `removed`. Each project has a main website in Umami and a suspect one for traffic over its network budget (3.5). |
 | `members` | project id, account (`G...` or `C...`), role | Role is `owner` or `member` |
 | `operators` | account, added by, added at | |
 | `linked_addresses` | project id, address, kind, verified by, sync cursor | Kind is `account` or `contract` |
@@ -601,8 +739,10 @@ The `ses` database:
 - **Data residency.** All stored data stays in Frankfurt, and the edge buffer is
   an R2 bucket restricted to the EU. The edge processes requests worldwide but
   stores nothing else: KV holds only the site registry, key hashes and the
-  daily pseudonym key, and Analytics Engine holds only rejection counts per
-  site.
+  daily pseudonym key, Analytics Engine holds only rejection counts per site,
+  and a Durable Object per site and day, in the EU jurisdiction, holds that
+  day's network pseudonyms and user-agent hashes until an hour after the day
+  ends.
 
 **Consent and jurisdictions.** The RFP asks for GDPR compliance without a
 client-side opt-in. Two sets of rules apply: GDPR, and the ePrivacy Directive's
@@ -631,14 +771,48 @@ each project shares its own anonymous aggregate statistics with SCF.
 
 - Worker `stellar-ecosystem-stats` on the custom domain
   `stellarstats.skyhitz.io`, configured in `apps/web/wrangler.jsonc`. Today it
-  serves the Next.js static export as static assets.
-- Planned: Worker code for `/e`, `/otlp/*` and `/api/*`, run before the asset
-  lookup only for those paths (`assets.run_worker_first`). Bindings for KV, an
-  R2 bucket in the EU jurisdiction, Analytics Engine and rate limiting, plus
-  the tunnel's service token as a secret.
+  serves the Next.js static export as static assets. Production moves to the
+  service domain (below).
+- Planned: Worker code for `/c`, `/e`, `/otlp/*` and `/api/*`, run before the
+  asset lookup only for those paths (`assets.run_worker_first`). Bindings for
+  KV, Durable Objects and an R2 bucket in the EU jurisdiction, Analytics Engine
+  and rate limiting, plus the tunnel's service token and the challenge signing
+  key as secrets.
 - Headers: `/_next/static/*` immutable (live), `/v/*` immutable with
+  `Access-Control-Allow-Origin: *`, `/c` and `/e` with
   `Access-Control-Allow-Origin: *`, and `/.well-known/stellar.toml` with
   `Access-Control-Allow-Origin: *`.
+
+**Domain** (planned, registered before the first real tracker tag in
+milestone 1)
+
+- Production uses a dedicated domain, written `stellarstats.example` in this
+  document. Everything a project copies into its code or configuration points
+  at it: the tracker script, `/c` and `/e`, the OTLP endpoint and the metrics
+  API, as well as the dashboard and `stellar.toml` with the SEP-10 home domain.
+- It is held so that it can be handed over. The registration sits with SCF from
+  the start, or in a registrar account used only for this service. The zone,
+  the Worker and the rest of the edge sit in a Cloudflare account used only for
+  this service. The domain is prepaid for several years, so it can't lapse
+  during a handover.
+- These hostnames never change, and machine endpoints never answer with a
+  redirect. We tested what a redirect does to each kind of traffic
+  ([`spikes/handover-redirects`](../spikes/handover-redirects/README.md)):
+  - Chromium won't follow one on the tracker's event requests, which all need
+    a CORS preflight. Requests that do follow one arrive with `Origin: null`,
+    which fails the site check in 3.1.
+  - A redirected tracker script still loads, but `document.currentScript.src`
+    still gives the old URL, which is where Umami's tracker sends its events
+    by default.
+  - A tenant CSP that names the old host blocks the new one.
+  - The Collector follows a 308, but a 301 turns its POST into a GET without
+    the spans, and they are dropped. The OpenTelemetry JS exporters fail on
+    both, and the Python exporter reports success while delivering nothing.
+- Projects with a Content Security Policy add the domain to `script-src` and
+  `connect-src`. The onboarding guide gives the exact lines.
+- `stellarstats.skyhitz.io` serves only the demo. Once production is live, it
+  redirects people to the production dashboard, which browsers handle well, and
+  nothing a project installs ever points at it.
 
 **Origin** (planned)
 
@@ -668,6 +842,7 @@ in the monorepo, so SCF can rebuild the whole system from it.
 | Pseudonym key | Daily | Writes the next UTC day's key to KV, set to expire an hour after that day ends |
 | KV sync | On every change, plus an hourly full pass | Site registry, key hashes and project status |
 | Cardinality check | Daily | Flags projects whose routes aren't normalizing |
+| Anomaly checks | Daily | Flags projects whose web traffic looks inflated (section 3.5) |
 
 **CI/CD** (planned). GitHub Actions runs lint, typecheck, tests, builds,
 `otelcol validate` and the ad-blocker check on tracker names on every pull
@@ -699,10 +874,14 @@ final tranche, then hand it over.
    (OpenTofu and Docker Compose).
 3. Migrate the data: dump the `umami` and `ses` databases, restore them into
    SCF's PostgreSQL, and check the totals per project.
-4. Switch traffic. `stellarstats.skyhitz.io` is a subdomain of skyhitz.io, so it
-   can't be transferred: it becomes a permanent redirect or forwarding rule to
-   SCF's domain, so existing tracker tags and collector configs keep working
-   while projects update them.
+4. Switch traffic. The service domain moves to SCF: its registration, if SCF
+   doesn't hold it already, and its zone. Projects change nothing, because
+   every tag, CSP and collector config already names that domain. The simplest
+   path hands SCF the Cloudflare account used only for this service, so DNS
+   doesn't change. If SCF rebuilt the edge in a Cloudflare account it already
+   has, the zone moves there and the nameservers change. Until DNS caches
+   expire (up to about two days), our edge then passes any request that still
+   reaches it to SCF's stack, as a proxy and never as a redirect.
 5. Rotate the secrets, including the SEP-10 signing key, to keys SCF controls.
 
 ## 10. Repository layout
@@ -719,6 +898,8 @@ infra/
   cloudflare/     OpenTofu for the Worker, KV, R2, DNS, Tunnel and Access (planned)
   collector/      Collector build manifest and config (planned)
   origin/         Docker Compose for the Frankfurt host (planned)
+spikes/
+  handover-redirects/  What a redirect from the old domain does to each kind of traffic (section 8)
 docs/
   ARCHITECTURE.md This document
                   Runbooks, onboarding guide, compliance statement and handover plan (planned)
@@ -742,9 +923,10 @@ screens. These are the changes:
 - **Admin.** Keys are issued by the API, which replaces `createDemoKey`.
   Removing a project sets its status to `removed`, and the edge stops accepting
   its data within about a minute.
-- **Setup placeholders.** In `apps/web/src/data/setup.ts`, the domain becomes
-  `stellarstats.skyhitz.io`, the tracker versions and integrity hash become
-  real, and the OTLP endpoint becomes `https://stellarstats.skyhitz.io/otlp`.
+- **Setup placeholders.** In `apps/web/src/data/setup.ts`, the placeholder
+  domain `stellarstats.example` becomes the service domain (section 8), which
+  also sets the OTLP endpoint, and the tracker versions and integrity hash
+  become real. The Setup screen also lists the CSP entries a project needs.
 - **Privacy copy.** `apps/web/src/data/privacy.ts` is updated to match
   section 7. "No opt-in needed: EU/EEA, UK" becomes the jurisdiction statement,
   and "24 months+" becomes "24 months".
@@ -760,24 +942,29 @@ screens. These are the changes:
 | Static web app with a separate API, on one domain | The app is fully prerendered, so static assets are fast and simple. We tried the OpenNext adapter for running Next.js on Workers, and requests hung with Next.js 16.4. | Data loads in the browser after sign-in, so screens need loading states. |
 | Sign-in with SEP-10, then SEP-45 | Identities match the accounts projects already use with SCF, and there are no passwords to store. | Every user needs a Stellar wallet, which fits this audience. |
 | One EU region for storage, with an EU buffer at the edge | Matches the data residency in the compliance statement. The edge keeps ingestion fast worldwide and available during origin outages. | Dashboards depend on the single origin, which is why their target is 99.9% rather than 99.99%. |
+| A dedicated, transferable domain from the first real tag | Tracker tags, tenant CSPs and collector configs all embed the hostname, and redirects break them (tested, see section 8). Owning the domain turns handover into a transfer that projects don't notice. | One more domain and registrar account to run. The demo stays on skyhitz.io. |
+| Inflation defense built from allowlisted inputs, proof of execution and per-network budgets, not a third-party challenge | Self-contained in the pinned tracker and the edge, reads no device characteristics, and covers both parts of the RFP's minimum: browser execution versus server-side posts, and many fingerprints from one address. | It can't prove a real browser. Real browsers on residential proxies remain possible, and the anomaly checks and the on-chain comparison are the answer to them. |
 
 ## 13. Order of work
 
 | Milestone | Due | Scope | Outcome |
 | --- | --- | --- | --- |
 | 0, done | | Web app on demo data, deployed | Live at stellarstats.skyhitz.io |
-| 1 (tranche 1) | Dec 18, 2026 | EU infrastructure as code, edge gateway, tracker, Umami, SEP-10 sign-in, enrollment | Skyhitz sends real web data, tenant web dashboard on live data |
-| 2 (tranche 2) | Jan 18, 2027 | OTLP ingestion, collector, metrics writer, API dashboard, Stellar call instrumentation, Wallets Kit events | Skyhitz's API metrics live, instrumentation published on npm |
-| 3 (tranche 3) | Feb 18, 2027 | Operator console and metrics API on live data, on-chain activity, erasure and retention, edge buffer, monitoring, documentation | Mainnet launch with at least 3 SCF projects on web analytics and 1 on API analytics |
+| 1 (tranche 1) | Dec 18, 2026 | Service domain, EU infrastructure as code, edge gateway with the field allowlist, tracker, Umami, SEP-10 sign-in, enrollment | Skyhitz sends real web data, tenant web dashboard on live data |
+| 2 (tranche 2) | Jan 18, 2027 | OTLP ingestion, collector, metrics writer, API dashboard, Stellar call instrumentation, Wallets Kit events, challenge tokens and per-network budgets | Skyhitz's API metrics live, instrumentation published on npm, inflation defense live |
+| 3 (tranche 3) | Feb 18, 2027 | Operator console and metrics API on live data, on-chain activity, erasure and retention, edge buffer, monitoring, anomaly checks, documentation | Inflation test published, then mainnet launch with at least 3 SCF projects on web analytics and 1 on API analytics |
 | Service window | 12 months from SCF's approval of tranche 3 | Hosting, support and security patches | Service levels in section 9 |
-| Handover | Months 6 to 12 of the window | Repository, infrastructure and data | SCF runs the service |
+| Handover | Months 6 to 12 of the window | Repository, infrastructure, data and domain | SCF runs the service |
+
+The challenge protocol ships before any project other than Skyhitz installs the
+tracker. The tag is pinned, so adding it later would mean every project
+changing its tag.
 
 ## 14. Open questions and risks
 
 1. **Hosting provider** for the Frankfurt origin.
-2. **Domain.** `stellarstats.skyhitz.io` can only be redirected at handover,
-   not transferred. A dedicated domain from the start would make the handover
-   cleaner.
+2. **Domain name.** Which name to register, and whether SCF holds the
+   registration from the start (section 8).
 3. **Consent position.** The jurisdiction list in the compliance statement needs
    legal review (section 7).
 4. **Privacy copy.** The privacy screen says country is "derived from an IP with
@@ -792,16 +979,23 @@ screens. These are the changes:
    or deployer?
 7. **On-chain backfill.** Horizon covers account history, but contract events
    older than RPC's window need another source, such as SDF's Hubble dataset.
-8. **Spike before building.** Check against the pinned Umami version that it
-   reads the country from `cf-ipcountry`, accepts the pseudonym in
-   `CLIENT_IP_HEADER`, and never falls back to a GeoIP lookup on it.
+8. **Spike before building.** Umami's current source answers most of this:
+   it takes the client IP from `CLIENT_IP_HEADER`, reads the country from
+   `cf-ipcountry` only when that IP is valid and isn't a private or local
+   address (hence the pseudonym format in 3.1), and runs its own GeoIP lookup
+   only when no country
+   header is present or the event body carries an `ip`, which the edge never
+   forwards. A spike on the pinned version has to confirm it.
+9. **Inflation thresholds.** Network budgets and difficulty levels (section
+   3.5) are first calibrated on one project's traffic and need review once
+   more projects are live.
 
 ## Appendix A. RFP requirements
 
 | RFP requirement | Where it's covered |
 | --- | --- |
 | Multi-tenant platform that SCF runs as a shared service, built on Umami or GoatCounter with a stated rationale | 1, 2, 12 |
-| Events only from frontend instrumentation, with bot mitigation that tells browser execution from server-side posts | 3.1 |
+| Events only from frontend instrumentation, with bot mitigation that tells browser execution from server-side posts and is skeptical of many fingerprints from one IP | 3.1, 3.5 |
 | Easy integration for static HTML, single-page apps and server-rendered sites | 3.1, Setup screen |
 | Versioned, pinned tracker with no remote updates, and a supply-chain defense | 3.1 |
 | Tracker and endpoint names that avoid ad blockers | 3.1 |
@@ -819,5 +1013,5 @@ screens. These are the changes:
 | Zero fees | 1 |
 | Monorepo with code, infrastructure-as-code, docs, runbooks, onboarding guide, tests, compliance docs and monitoring | 8, 10 |
 | Live adoption: at least 3 SCF projects on web analytics and 1 on API analytics, with operator and tenant views | 13 |
-| 12-month hosting and support window, service levels and handover | 9 |
+| 12-month hosting and support window, service levels and handover, with domain transfer | 8, 9 |
 | OSI-approved open-source license | MIT, see [`LICENSE`](../LICENSE) |

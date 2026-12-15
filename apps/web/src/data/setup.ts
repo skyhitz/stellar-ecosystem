@@ -2,7 +2,10 @@
  * Instrumentation snippets shown during enrollment and on the Setup screen.
  *
  * Placeholders to replace before launch: the domain `stellarstats.example`,
- * the script versions and the integrity hash.
+ * which stands for the dedicated service domain (docs/ARCHITECTURE.md,
+ * section 8), the script versions and the integrity hash. The exporter keeps
+ * the name `otlphttp`, which every Collector version accepts; `otlp_http`
+ * exists only from v0.144.
  */
 export const TRACKER = {
   version: "v1.4.2",
