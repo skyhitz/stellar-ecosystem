@@ -214,20 +214,38 @@ The system has three zones:
    | `DISABLE_TELEMETRY` | `1` | No calls home |
    | `PRIVATE_MODE` | `1` | Blocks Umami's external network calls |
 
+The result: the full IP never leaves Cloudflare's edge, and sessions can't be
+linked across sites or days.
+
 **Ad blockers.** The names `/v/{version}/app.js`, `/c` and `/e` avoid the
 patterns ad blockers filter on, and CI checks them against EasyList and
 EasyPrivacy. It also checks them against the NoCoin list and uBlock Origin's
 resource-abuse list, which block in-browser miners, since a proof of work could
-be mistaken for one. Projects don't proxy the endpoints through their own
-domains:
-behind a project's proxy, every event would arrive from the project's server,
-so the edge would see one network instead of the visitors' and would have to
-trust whatever address the proxy claims. If blocking by domain becomes a
-problem, a project can get a first-party hostname as a custom hostname on our
-own edge (Cloudflare for SaaS), where browsers still connect to us directly.
+be mistaken for one. Names only help until the domain itself is known: lists
+such as EasyPrivacy, which uBlock Origin and Brave use by default, block
+analytics services by domain, and they are likely to list ours once it is in
+use. Blocking is the visitor's choice, and SES doesn't try to get around it:
 
-The result: the full IP never leaves Cloudflare's edge, and sessions can't be
-linked across sites or days.
+- Projects don't proxy the endpoints through their own domains. Behind a
+  project's proxy, every event would arrive from the project's server, so the
+  edge would see one network instead of the visitors' and would have to trust
+  whatever address the proxy claims.
+- A hostname on the project's own domain that points at our edge wouldn't hide
+  us for long. uBlock Origin on Firefox, and Brave, look up where a hostname
+  points and block by the domain behind it, and some lists collect such
+  hostnames.
+- The service domain never changes to get off a list, since every tag and CSP
+  names it (section 8).
+
+Instead, a daily job checks the major lists for rules that match the domain or
+the tracker's paths and alerts operators (section 8). A new listing goes into
+the published method's changelog with its date, since every project's web
+figures drop in the days after it. The method also says that web figures count
+only visitors whose browsers allow the tracker, and that the share blocked
+varies by audience: technical audiences block more, which matters when
+comparing, say, developer documentation with a consumer wallet. On-chain
+activity and API metrics aren't affected. A project that wants to know its own
+share can compare the page views SES reports with its own server logs.
 
 ### 3.2 API metrics (flow 2)
 
@@ -447,13 +465,22 @@ gigabytes. A load test at the target volume is part of milestone 2.
   session's project, never from the request.
 - **Operator screens and the public landing page.** These read a rollup table
   refreshed every hour: for each project and each range (7D, 30D, 90D, 12M),
-  the operator table columns. Unique visitors don't add up across days, so the
-  rollup stores per-range values rather than daily sums. 24H is queried live.
-  Web figures leave out suspect traffic, and the suspect share is shown next
-  to them as Bot % (section 3.5). Rejected posts are shown separately and
-  never flag a project. Projects whose Bot % is above 15%, or whose error rate
-  is above 1.5%, are flagged for review, as in the demo. API figures are
-  labeled as reported by the project's own collector.
+  the operator table columns. 24H is queried live. Web figures leave out
+  suspect traffic, and the suspect share is shown next to them as Bot %
+  (section 3.5). Rejected posts are shown separately and never flag a project.
+  Projects whose Bot % is above 15%, or whose error rate is above 1.5%, are
+  flagged for review, as in the demo. API figures are labeled as reported by
+  the project's own collector.
+- **Visitors are counted per day.** A visitor's pseudonym changes every UTC
+  day and differs between sites (3.1), so SES can't tell that someone came
+  back the next day or also visited another project. That is by design
+  (goal 1). Within a day, a visitor counts once per network and browser, as in
+  other cookieless analytics. For a longer range, the figure is the sum of its
+  days, so someone who visits on five days counts five times. Screens and the
+  metrics API call it visitor-days and give the daily average with it
+  (section 11). Ecosystem totals add up projects the same way, so a person who
+  visits two projects counts twice. Every project is counted alike, so
+  comparisons hold, but the figure isn't a count of people.
 - **Metrics API.** Machine consumers call `GET /api/v1/...` with
   `Authorization: Bearer ses_live_...` and get the same aggregates as JSON,
   read-only.
@@ -906,6 +933,19 @@ milestone 1)
   the Worker and the rest of the edge sit in a Cloudflare account used only for
   this service. The domain is prepaid for several years, so it can't lapse
   during a handover.
+- Whoever controls the domain receives every project's events and spans. They
+  can't change the tracker on projects' pages, which the tag's integrity hash
+  pins (3.1), but the accounts that hold the registration and the zone still
+  get the strongest protection in the system:
+  - Signing in needs a hardware security key, and at least two people hold
+    one, so a lost key or a departure can't lock the service out. The
+    registrar is chosen to support this.
+  - The registrar's transfer lock is on, and so is DNSSEC.
+  - CAA records allow only the certificate authorities Cloudflare uses, and
+    certificate transparency alerts report any new certificate for the domain.
+  - On top of the prepaid years, auto-renew is on, with alerts before expiry.
+  - The accounts' contact emails are on another domain, so a problem with
+    this one can't block the recovery of the accounts that would fix it.
 - These hostnames never change, and machine endpoints never answer with a
   redirect. We tested what a redirect does to each kind of traffic
   ([`spikes/handover-redirects`](../spikes/handover-redirects/README.md)):
@@ -954,6 +994,7 @@ in the monorepo, so SCF can rebuild the whole system from it.
 | KV sync | On every change, plus an hourly full pass | Site registry, key hashes and project status |
 | Cardinality check | Daily | Flags projects whose routes aren't normalizing |
 | Anomaly checks | Daily | Flags projects whose web or API traffic looks inflated (section 3.5) |
+| Filter lists | Daily | Checks EasyList, EasyPrivacy, uBlock Origin's lists, AdGuard's tracking list and NoCoin for rules that match the service domain or the tracker's paths, and alerts operators (3.1) |
 
 **CI/CD** (planned). GitHub Actions runs lint, typecheck, tests, builds,
 `otelcol validate` and the ad-blocker check on tracker names on every pull
@@ -991,12 +1032,23 @@ and can read the audit log of every operator action (section 3.5).
    SCF's PostgreSQL, and check the totals per project.
 4. Switch traffic. The service domain moves to SCF: its registration, if SCF
    doesn't hold it already, and its zone. Projects change nothing, because
-   every tag, CSP and collector config already names that domain. The simplest
-   path hands SCF the Cloudflare account used only for this service, so DNS
-   doesn't change. If SCF rebuilt the edge in a Cloudflare account it already
-   has, the zone moves there and the nameservers change. Until DNS caches
-   expire (up to about two days), our edge then passes any request that still
-   reaches it to SCF's stack, as a proxy and never as a redirect.
+   every tag, CSP and collector config already names that domain.
+   - The registration can move at the start of the window, ahead of the other
+     steps, since the nameservers don't change with it. Handing over the
+     registrar account, or moving the domain to SCF's account at the same
+     registrar, is quick. A move to another registrar can be refused for up
+     to 60 days after the domain was registered, transferred or given a new
+     registrant, so it shouldn't wait for the end of the window.
+   - The simplest path for the zone hands SCF the Cloudflare account used only
+     for this service, so DNS doesn't change. If SCF rebuilt the edge in a
+     Cloudflare account it already has, the zone moves there and the
+     nameservers change. DNSSEC is turned off first, by removing the DS record
+     at the registrar and waiting until caches have dropped it, then turned on
+     again in the new account. Otherwise resolvers that check DNSSEC, the large
+     public ones included, would stop resolving the domain.
+   - Until DNS caches expire (up to about two days), our edge passes any
+     request that still reaches it to SCF's stack, as a proxy and never as a
+     redirect.
 5. Rotate the secrets, including the SEP-10 signing key, to keys SCF controls.
 
 ## 10. Repository layout
@@ -1028,6 +1080,12 @@ screens. These are the changes:
 - **Data modules.** The functions in `apps/web/src/data` keep their return
   types but become async calls to the SES API. Screens gain loading and error
   states, since the functions are synchronous today.
+- **Visitor counts.** For ranges longer than a day, "Unique visitors" becomes
+  "Visitor-days", with the daily average next to it: on the tenant web
+  screen, in the operator table and comparisons, and on the landing page
+  (3.3). `scaleVisitors` in `apps/web/src/data/ranges.ts`, which assumes
+  returning visitors are counted once, goes away, since visitor-days add up
+  like page views.
 - **Roles.** The Public / Tenant / Operator switch in the header is replaced by
   the signed-in session's role, and `TENANT_PROJECT` comes from the session.
 - **Enrollment.** A "Connect wallet" step comes first, and that account becomes
@@ -1057,7 +1115,7 @@ screens. These are the changes:
 | Static web app with a separate API, on one domain | The app is fully prerendered, so static assets are fast and simple. We tried the OpenNext adapter for running Next.js on Workers, and requests hung with Next.js 16.4. | Data loads in the browser after sign-in, so screens need loading states. |
 | Sign-in with SEP-10, then SEP-45 | Identities match the accounts projects already use with SCF, and there are no passwords to store. | Every user needs a Stellar wallet, which fits this audience. |
 | One EU region for storage, with an EU buffer at the edge | Matches the data residency in the compliance statement. The edge keeps ingestion fast worldwide and available during origin outages. | Dashboards depend on the single origin, which is why their target is 99.9% rather than 99.99%. |
-| A dedicated, transferable domain from the first real tag | Tracker tags, tenant CSPs and collector configs all embed the hostname, and redirects break them (tested, see section 8). Owning the domain turns handover into a transfer that projects don't notice. | One more domain and registrar account to run. The demo stays on skyhitz.io. |
+| A dedicated, transferable domain from the first real tag | Tracker tags, tenant CSPs and collector configs all embed the hostname, and redirects break them (tested, see section 8). Owning the domain turns handover into a transfer that projects don't notice. | One more domain and registrar account to run and protect (section 8). The demo stays on skyhitz.io. |
 | Inflation defense built from allowlisted inputs, proof of execution, per-network budgets and conservative counting, not a third-party challenge | Self-contained in the pinned tracker and the edge, reads no device characteristics, and covers both parts of the RFP's minimum: browser execution versus server-side posts, and many fingerprints from one address. Its thresholds change only with SCF's approval. | It can't prove a real browser. Real browsers on residential proxies and visits a project pays for remain possible, and the anomaly checks and the on-chain comparison are the answer to them. |
 
 ## 13. Order of work
@@ -1067,7 +1125,7 @@ screens. These are the changes:
 | 0, done | | Web app on demo data, deployed | Live at stellarstats.skyhitz.io |
 | 1 (tranche 1) | Dec 18, 2026 | Service domain, EU infrastructure as code, edge gateway with the field allowlist, tracker, Umami, SEP-10 sign-in, enrollment | Skyhitz sends real web data, tenant web dashboard on live data |
 | 2 (tranche 2) | Jan 18, 2027 | OTLP ingestion, collector, metrics writer, API dashboard, Stellar call instrumentation, Wallets Kit events, challenge tokens, per-network budgets, and the counting rules for frames, visibility and key events | Skyhitz's API metrics live, instrumentation published on npm, inflation defense live |
-| 3 (tranche 3) | Feb 18, 2027 | Operator console and metrics API on live data, on-chain activity, erasure and retention, edge buffer, monitoring, anomaly checks on web and API traffic, SCF approval of threshold changes, audit log and appeals, documentation | Inflation test published, then mainnet launch with at least 3 SCF projects on web analytics and 1 on API analytics |
+| 3 (tranche 3) | Feb 18, 2027 | Operator console and metrics API on live data, on-chain activity, erasure and retention, edge buffer, monitoring, filter-list checks, anomaly checks on web and API traffic, SCF approval of threshold changes, audit log and appeals, documentation | Inflation test published, then mainnet launch with at least 3 SCF projects on web analytics and 1 on API analytics |
 | Service window | 12 months from SCF's approval of tranche 3 | Hosting, support and security patches | Service levels in section 9 |
 | Handover | Months 6 to 12 of the window | Repository, infrastructure, data and domain | SCF runs the service |
 
@@ -1078,8 +1136,8 @@ the pinned tag, so adding them later would mean every project changing its tag.
 ## 14. Open questions and risks
 
 1. **Hosting provider** for the Frankfurt origin.
-2. **Domain name.** Which name to register, and whether SCF holds the
-   registration from the start (section 8).
+2. **Domain name.** Which name to register, whether SCF holds the registration
+   from the start, and who holds its security keys (section 8).
 3. **Consent position.** The jurisdiction list in the compliance statement needs
    legal review (section 7).
 4. **Privacy copy.** The privacy screen says country is "derived from an IP with
@@ -1120,7 +1178,7 @@ the pinned tag, so adding them later would mean every project changing its tag.
 | Versioned, pinned tracker with no remote updates, and a supply-chain defense | 3.1 |
 | Tracker and endpoint names that avoid ad blockers | 3.1 |
 | GDPR compliance without client-side opt-in, with non-compliant jurisdictions stated, data residency declared and tenant-triggered erasure | 7 |
-| Page views, unique visitors, referrers, session duration, bounce rate, country, device and browser | 3.1, 3.3 |
+| Page views, unique visitors, referrers, session duration, bounce rate, country, device and browser | 3.1, 3.3. Unique visitors are counted per day, and longer ranges show visitor-days. |
 | Custom events and Stellar Wallets Kit capture (nice to have) | 3.1 |
 | Private tenant dashboard and global operator dashboard with filtering, sorting and comparison | 3.3 |
 | OpenTelemetry dual export, with traces, spans and logs discarded and counters and histograms stored in PostgreSQL | 3.2 |
